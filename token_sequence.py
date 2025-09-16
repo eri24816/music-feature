@@ -1,3 +1,4 @@
+from typing import Sequence
 from music_data_analysis import Note, Pianoroll
 import torch
 
@@ -33,16 +34,15 @@ class TokenSequence:
 
 
     @staticmethod
-    def tokenize(pianoroll: Pianoroll, frames_per_bar: int = 32):
+    def tokenize(pianoroll: Pianoroll, frames_per_bar: int = 32, min_pitch: int = 21):
         tokenized_bars = []
         for bar in pianoroll.iter_over_bars_pr():
-            tokenized_bars.append(TokenSequence.tokenize_bar(bar, frames_per_bar))
-        result = TokenSequence.cat_length_dim(tokenized_bars)
-        result.add_bar_token() # serve as "end of sequence" token
+            tokenized_bars.append(TokenSequence.tokenize_bar(bar, frames_per_bar, min_pitch))
+        result = TokenSequence.cat_length_dim_single(tokenized_bars)
         return result
 
     @staticmethod
-    def tokenize_bar(bar: Pianoroll, frames_per_bar: int, max_note_duration: int = 64):
+    def tokenize_bar(bar: Pianoroll, frames_per_bar: int, max_note_duration: int = 64, min_pitch: int = 21):
         token_type = []
         pos = []
         pitch = []
@@ -63,7 +63,7 @@ class TokenSequence:
         def add_note_token(pitch_value, duration_value, velocity_value):
             token_type.append(TokenSequence.NOTE_TOKEN)
             pos.append(current_pos)
-            pitch.append(pitch_value)
+            pitch.append(pitch_value - min_pitch)
             duration.append(duration_value)
             velocity.append(velocity_value)
             advance.append(0)
@@ -103,12 +103,16 @@ class TokenSequence:
                 duration_value = min(duration_value, max_note_duration)
             add_note_token(pitch_value=note.pitch, duration_value=duration_value, velocity_value=note.velocity)
 
+        add_bar_token()
+
         return TokenSequence(torch.tensor([pitch]), torch.tensor([velocity]), torch.tensor([duration]), torch.tensor([advance]), torch.tensor([token_type]), frames_per_bar)
 
     @staticmethod
     def cat_length_dim(token_sequences: 'list[TokenSequence]'):
         '''
         Concatenate the token sequences along the length dimension, producing a token sequence with summed length.
+        Return a RawTokenSequence because there may be pad tokens in the middle, making the TokenSequence invalid.
+        To get a TokenSequence, use cat_length_dim_single.
         '''
 
         pitch = torch.cat([token_sequence.pitch for token_sequence in token_sequences], dim=1)
@@ -116,8 +120,30 @@ class TokenSequence:
         duration = torch.cat([token_sequence.duration for token_sequence in token_sequences], dim=1)
         advance = torch.cat([token_sequence.advance for token_sequence in token_sequences], dim=1)
         token_type = torch.cat([token_sequence.token_type for token_sequence in token_sequences], dim=1)
+        pos = torch.cat([token_sequence.pos for token_sequence in token_sequences], dim=1)
 
-        return TokenSequence(pitch=pitch, velocity=velocity, duration=duration, advance=advance, token_type=token_type, frames_per_bar=token_sequences[0].frames_per_bar)
+        return RawTokenSequence(pitch=pitch, velocity=velocity, duration=duration, advance=advance, token_type=token_type, pos=pos)
+
+    @staticmethod
+    def cat_length_dim_single(token_sequences: 'list[TokenSequence]'):
+        '''
+        Concatenate the token sequences along the length dimension. All token sequences must have batch size 1 and no pad tokens.
+        '''
+        assert all(token_sequence.batch_size == 1 for token_sequence in token_sequences)
+        assert all(token_sequence.is_pad.sum() == 0 for token_sequence in token_sequences)
+
+        # remove "eos" tokens from all token sequences
+        pitch = torch.cat([token_sequence.pitch[:,:-1] for token_sequence in token_sequences], dim=1)
+        velocity = torch.cat([token_sequence.velocity[:,:-1] for token_sequence in token_sequences], dim=1)
+        duration = torch.cat([token_sequence.duration[:,:-1] for token_sequence in token_sequences], dim=1)
+        advance = torch.cat([token_sequence.advance[:,:-1]   for token_sequence in token_sequences], dim=1)
+        token_type = torch.cat([token_sequence.token_type[:,:-1] for token_sequence in token_sequences], dim=1)
+        
+        result = TokenSequence(pitch=pitch, velocity=velocity, duration=duration, advance=advance, token_type=token_type, frames_per_bar=token_sequences[0].frames_per_bar)
+
+        # add "eos" token at the end
+        result.add_bar_token()
+        return result
 
     @staticmethod
     def cat_batch_dim(token_sequences: 'list[TokenSequence]'):
@@ -128,7 +154,7 @@ class TokenSequence:
         velocity = tensor_op.pad_and_cat([token_sequence.velocity for token_sequence in token_sequences], pad_dim=1, cat_dim=0)
         duration = tensor_op.pad_and_cat([token_sequence.duration for token_sequence in token_sequences], pad_dim=1, cat_dim=0)
         advance = tensor_op.pad_and_cat([token_sequence.advance for token_sequence in token_sequences], pad_dim=1, cat_dim=0)
-        token_type = tensor_op.pad_and_cat([token_sequence.token_type for token_sequence in token_sequences], pad_dim=1, cat_dim=0)
+        token_type = tensor_op.pad_and_cat([token_sequence.token_type for token_sequence in token_sequences], pad_dim=1, cat_dim=0, pad_value=TokenSequence.PAD_TOKEN)
         return TokenSequence(pitch=pitch, velocity=velocity, duration=duration, advance=advance, token_type=token_type, frames_per_bar=token_sequences[0].frames_per_bar)
 
     def __init__(self, pitch: torch.Tensor, velocity: torch.Tensor, duration: torch.Tensor, advance: torch.Tensor, token_type: torch.Tensor, frames_per_bar:int, device: torch.device|str='cpu'):
@@ -171,13 +197,19 @@ class TokenSequence:
 
     @property
     def full_duration(self):
-        return torch.ceil(self.pos[:, -1] / self.frames_per_bar).long() * self.frames_per_bar
+        # jump to next bar line if the last token is a bar token
+        result = self.pos[:, -1] + self.is_bar[:, -1] * (self.frames_per_bar - (self.pos[:, -1] % self.frames_per_bar))
+
+        # snap to the next bar line
+        result = torch.ceil(result / self.frames_per_bar).long() * self.frames_per_bar
+        return result
 
     @property
     def pos(self):
         pos_slices = []
         pos_slices.append(torch.zeros(self.batch_size, dtype=torch.long, device=self.device))
-        pos_slices.append(torch.zeros(self.batch_size, dtype=torch.long, device=self.device))
+        if self.num_tokens > 1:
+            pos_slices.append(torch.zeros(self.batch_size, dtype=torch.long, device=self.device))
         for i in range(2, self.num_tokens):
             pos_increment = 0
             pos_increment += self.advance[:, i-1]
@@ -189,6 +221,10 @@ class TokenSequence:
         return self.pitch.shape[1]
     
     def __repr__(self):
+        return self.to_string(15)
+
+    def to_string(self, max_length: int = 15):
+        
         if self.batch_size > 1:
             return f'TokenSequence batch size: {self.batch_size}, token count: {self.num_tokens}, full_duration: {self.full_duration} frames\n'
         result = ''
@@ -202,7 +238,7 @@ class TokenSequence:
             ('advance', self.advance[0]),
         ]:
             result += f'{name:11}'
-            for i in range(min(len(value), 15)):
+            for i in range(min(len(value), max_length)):
                 result += f'{int(value[i]):4}'
             if len(value) > 15:
                 result += '...'
@@ -262,17 +298,18 @@ class TokenSequence:
         self.duration = torch.cat([self.duration, torch.tensor([[0]], dtype=torch.long, device=self.device)], dim=1)
         self.advance = torch.cat([self.advance, torch.tensor([[advance]], dtype=torch.long, device=self.device)], dim=1)
 
-    def detokenize(self):
+    def detokenize(self, min_pitch: int = 21):
         assert self.batch_size == 1, 'Detokenization is only supported for batch size 1'
         notes: list[Note] = []
         current_pos = 0
-        for i in range(len(self)):
+        for i in range(1,len(self)):
             if self.token_type[0,i] == TokenSequence.NOTE_TOKEN:
-                notes.append(Note(onset=current_pos, offset=current_pos + int(self.duration[0,i].item()), pitch=int(self.pitch[0,i].item()), velocity=int(self.velocity[0,i].item())))
-                current_pos += int(self.duration[0,i].item())
+                notes.append(Note(onset=current_pos, offset=current_pos + int(self.duration[0,i].item()), pitch=int(self.pitch[0,i].item()) + min_pitch, velocity=int(self.velocity[0,i].item())))
             elif self.token_type[0,i] == TokenSequence.ADVANCE_TOKEN:
-                pass
-        return Pianoroll(notes=notes)
+                current_pos += int(self.advance[0,i].item())
+            elif self.token_type[0,i] == TokenSequence.BAR_TOKEN:
+                current_pos = (current_pos // self.frames_per_bar + 1) * self.frames_per_bar
+        return Pianoroll(notes=notes, duration=int(self.full_duration[0].item()))
 
 if __name__ == '__main__':
     pr = Pianoroll(

@@ -7,6 +7,15 @@ from token_sequence import TokenSequence
 from shape_guard import shape_guard
 from torch import Tensor
 
+class EmbeddingWithNegativePadding(nn.Module):
+    def __init__(self, num_embeddings, embedding_dim):
+        super().__init__()
+        self.embedding = nn.Embedding(num_embeddings, embedding_dim)
+    
+    def forward(self, input):
+        input = input.clamp(min=0)
+        return self.embedding(input) * (input >= 0).unsqueeze(-1)
+
 class TokenToFeature(nn.Module):
     '''
     Embed a token into a feature vector. Entries across dimension b and l are independent.
@@ -15,7 +24,7 @@ class TokenToFeature(nn.Module):
     '''
     def __init__(self, dim, n_advance, n_pitch, n_duration, n_velocity):
         super().__init__()
-        self.token_type_embed = nn.Embedding(3, dim)
+        self.token_type_embed = EmbeddingWithNegativePadding(3, dim)
         self.advance_embed = nn.Embedding(n_advance, dim)
         self.pitch_embed = nn.Embedding(n_pitch, dim)
         self.duration_embed = nn.Embedding(n_duration, dim)
@@ -62,9 +71,8 @@ class FeatureToToken(nn.Module):
             gt='b l',
         )
         def cross_entropy_with_class_dim_last(logits, gt):
-            B, L, C = logits.shape
-            logits = logits.view(B, C, L)
-            return F.cross_entropy(logits, gt, reduction='none')
+            logits = logits.permute(0, 2, 1)
+            return F.cross_entropy(logits, gt, reduction='none', ignore_index=TokenSequence.PAD_TOKEN)
 
         @shape_guard(
             logits='b l c',
@@ -78,7 +86,7 @@ class FeatureToToken(nn.Module):
                 return cross_entropy_with_class_dim_last(logits, gt).sum(dim=1).mean()
 
         token_type_logits = self.token_type_classifier(features)
-        token_type_nll = nll(token_type_logits, gt_token_seq.token_type)
+        token_type_nll = nll(token_type_logits, gt_token_seq.token_type, ~gt_token_seq.is_pad)
 
         advance_logits = self.advance_classifier(features)
         advance_nll = nll(advance_logits, gt_token_seq.advance, gt_token_seq.is_advance)
@@ -186,7 +194,7 @@ class Encoder(nn.Module):
 
         # average over tokens
         denominator = mask.sum(dim=1) # b
-        x = x.sum(dim=1) / denominator.unsqueeze(1) # b d
+        x = (x*mask.unsqueeze(2)).sum(dim=1) / denominator.unsqueeze(1) # b d
 
         # feed forward
         x = self.feed_forward(x) # b d
@@ -205,7 +213,7 @@ class Decoder(nn.Module):
         self.token_to_feature = TokenToFeature(dim=dim, n_advance=n_advance, n_pitch=n_pitch, n_duration=n_duration, n_velocity=n_velocity)
         self.condition_input_layer = nn.Linear(input_dim, dim)
         self.transformer = x_transformers.x_transformers.AttentionLayers(
-            causal=False,
+            causal=True,
             dim=dim,
             depth=n_layers,
             heads=8,
@@ -218,17 +226,18 @@ class Decoder(nn.Module):
         output_sequence = target[:, 1:]
         x = self.token_to_feature(input_sequence)
         condition = self.condition_input_layer(condition)
-        x = self.transformer.forward(x, pos=input_sequence.pos, in_attn_cond=condition)
+        x = self.transformer(x, pos=input_sequence.pos, in_attn_cond=condition)
         result = self.token_predictor(x, output_sequence)
         return result
 
-    @shape_guard(features="1 d")
-    def sample(self, features: torch.Tensor, duration: int):
-        tokens = TokenSequence.empty(frames_per_bar=32)
-        tokens.add_bar_token() # this serves as the "start" token
-        while tokens.full_duration < duration:
+    @shape_guard(condition="1 d")
+    def sample(self, condition: torch.Tensor, duration: int):
+        tokens = TokenSequence.empty(frames_per_bar=32).to(condition.device)
+        condition = self.condition_input_layer(condition)
+        while not (tokens.full_duration >= duration and tokens.is_bar[0,-1]):
             # predict the next token
-            x = self.transformer(features, pos=tokens.pos) # b=1 l d
+            x = self.token_to_feature(tokens)
+            x = self.transformer(x, pos=tokens.pos, in_attn_cond=condition) # b=1 l d
             x = x[0, -1, :] # d,  only use the activation of the last token
             prediction = self.token_predictor.sample(x)
             if prediction['token_type'] == TokenSequence.BAR_TOKEN:

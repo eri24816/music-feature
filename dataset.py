@@ -219,3 +219,77 @@ class SegmentDataset(Dataset):
             return self.transform(segment, **self.transform_kwargs)
         else:
             return segment
+
+
+class FullSongDataset(Dataset):
+    def __init__(
+        self,
+        dataset_path: Path,
+        frames_per_beat: int = 8,
+        min_duration: int = 0,
+        max_duration: int = 100000000000,
+        input_file_format: Literal["pianoroll", "midi"] = "pianoroll",
+        transform: Callable[[music_data_analysis.Song], Any] | None = None,
+        split: Literal["train", "test", "all"] = "all",
+        train_set_ratio: float = 0.9,
+        filter_channels: list[str] | None = None,
+    ):
+        self.ds = music_data_analysis.Dataset(
+            dataset_path, song_search_index="duration"
+        )
+        self.frames_per_beat = frames_per_beat
+        self.min_duration = min_duration
+        self.max_duration = max_duration
+        self.input_file_format = input_file_format
+        self.transform = transform
+        self.songs = self.ds.songs()
+
+        original_len = len(self.songs)
+
+        self.songs = [
+            song
+            for song in self.songs
+            if song.read_json("duration") * self.frames_per_beat // 64
+            < self.max_duration
+            and song.read_json("duration") * self.frames_per_beat // 64
+            >= self.min_duration
+        ]
+
+        if split == "train":
+            self.songs = [
+                song
+                for song in self.songs
+                if is_train_sample(song.song_name, train_set_ratio)
+                and (filter_channels is None or get_channel_of_song(song.song_name) in filter_channels)
+            ]
+        elif split == "test":
+            self.songs = [
+                song
+                for song in self.songs
+                if not is_train_sample(song.song_name, train_set_ratio)
+                and (filter_channels is None or get_channel_of_song(song.song_name) in filter_channels)
+            ]
+        elif split == "all":
+            pass
+        else:
+            raise ValueError(f"Invalid split: {split}")
+
+        print(
+            f"FullSongPianorollDataset initialized with {len(self.songs)} songs filtered from {original_len} songs. Split: {split}"
+        )
+
+    def __len__(self):
+        return len(self.songs)
+
+    def __getitem__(self, idx):
+        if idx < 0:
+            idx = len(self) + idx
+        if idx < 0 or idx >= len(self):
+            raise IndexError(
+                f"Index {idx} is out of bounds for the dataset of length {len(self)}"
+            )
+        song: music_data_analysis.Song = self.songs[idx]
+        if self.transform is not None:
+            return self.transform(song)
+        else:
+            return song

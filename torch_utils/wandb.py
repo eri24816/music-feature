@@ -29,7 +29,7 @@ def pianorolls_to_img(pianorolls: list[Pianoroll], path: Path, size_factor: int 
     for i, pr in enumerate(pianorolls):
         for time, pitch, vel, offset in pr.iter_over_notes_unpack():
             if time >= pr.duration:
-                print("Warning: time >= duration") #TODO: fix this
+                print("Warning: time >= duration", time, pr.duration) #TODO: fix this
                 continue
             img[pitch - 21 + 88 * i, time] = vel
     # enlarge the image
@@ -81,7 +81,7 @@ def log_pianoroll(
         pianoroll = [pianoroll]
     pianorolls_to_img(pianoroll, img_path, annotations=annotations)
     image = wandb.Image(str(img_path))
-    wandb.log({name: image})
+    wandb.log({name: image}, step=step)
     return image
 
 def log_midi_as_audio(
@@ -111,5 +111,5 @@ def log_midi_as_audio(
     # delete the wav file
     wav_path.unlink()
     audio = wandb.Audio(str(mp3_path), caption=f"{name} {step}")
-    wandb.log({name: audio})
+    wandb.log({name: audio}, step=step)
     return audio
